@@ -50,6 +50,7 @@ video{display:none;width:100%;border-radius:20px;background:#000;max-height:46vh
 .sc h2{margin:0 0 6px;font:800 22px Baloo 2,Nunito;color:var(--pk)}
 #sx,#cx{position:absolute;right:14px;top:12px;border:0;background:var(--so);color:var(--pk);width:34px;height:34px;border-radius:50%;font-size:16px}
 #shh{font:700 40px Noto Sans SC,sans-serif}#shp{color:var(--mut)}#sdt{white-space:pre-wrap;margin:6px 0 10px;font-size:16px}
+.vi[data-fb]::after{content:" ·G";opacity:.45;font-size:12px}
 </style></head><body><div class="app">
 <header><button id="cb" aria-label="Cài đặt DeepSeek">⚙️</button><h1>Nghe Hoa 🌸</h1><p>Nghe tiếng Trung · chữ Hán · dịch miễn phí hoặc bằng DeepSeek</p></header>
 <nav><button class="on" data-t="live">🎤 Nghe</button><button data-t="video">🎬 Video</button><button data-t="vocab">📒 Từ vựng</button></nav>
@@ -81,7 +82,7 @@ video{display:none;width:100%;border-radius:20px;background:#000;max-height:46vh
 <select id="ce"><option value="google">Google Dịch – miễn phí, không cần key</option><option value="deepseek">DeepSeek – chính xác hơn, cần API key</option></select>
 <p class="hint" style="text-align:left">Chỉ khi chọn DeepSeek: dán API key của bạn (lấy tại platform.deepseek.com). Key chỉ lưu trong trình duyệt của bạn, không nằm trong GitHub.</p>
 <input id="ck" type="password" placeholder="sk-…" autocomplete="off">
-<select id="cm"><option value="deepseek-flash">deepseek-flash (nhanh, rẻ)</option><option value="deepseek-v4-pro">deepseek-v4-pro (chính xác hơn, chậm hơn)</option></select>
+<select id="cm"><option value="deepseek-v4-flash">deepseek-v4-flash (nhanh, rẻ)</option><option value="deepseek-v4-pro">deepseek-v4-pro (chính xác hơn, chậm hơn)</option></select>
 <div class="row"><button id="cs">💾 Lưu &amp; thử</button></div><div id="cst" class="hint"></div></div></div>
 
 <script>
@@ -89,50 +90,131 @@ const $=i=>document.getElementById(i),el=(t,c,x)=>{const e=document.createElemen
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition,vid=$('vid');
 let V={},CFG={key:'',model:'deepseek-flash',engine:'google'},want=false,rec=null,lastT='',lastAt=0,interim='',lastStart=0,wl=null,cur=null,L=[],hist=[],noThink=false,curS='';
 try{V=JSON.parse(localStorage.getItem('nh_v')||'{}');Object.assign(CFG,JSON.parse(localStorage.getItem('nh_c')||'{}'))}catch(e){}
+if(!/^deepseek-v4-(flash|pro)$/.test(CFG.model))CFG.model='deepseek-v4-flash';
 const saveV=()=>{try{localStorage.setItem('nh_v',JSON.stringify(V))}catch(e){}},saveC=()=>{try{localStorage.setItem('nh_c',JSON.stringify(CFG))}catch(e){}};
 const st=s=>$('st').textContent=s,hint=s=>$('vh').textContent=s,fmt=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
 const py=s=>{try{return pinyinPro.pinyin(s,{toneType:'symbol'})}catch(e){return ''}};
 const seg=s=>{try{return[...new Intl.Segmenter('zh',{granularity:'word'}).segment(s)].map(x=>({s:x.segment,w:x.isWordLike}))}catch(e){return[...s].map(c=>({s:c,w:/[\u4e00-\u9fff]/.test(c)}))}};
 const needKey=()=>CFG.engine==='deepseek'&&!CFG.key;
-const errT=e=>{const m=String(e&&e.message||e);return m==='nokey'?'Chưa nhập DeepSeek API key (⚙️)':/401/.test(m)?'API key sai':/402/.test(m)?'Tài khoản DeepSeek hết số dư':/429/.test(m)?'Gọi quá nhanh, thử lại sau':/Failed|NetworkError|Load failed/.test(m)?'Lỗi mạng hoặc bị chặn kết nối':m};
+const errT=e=>{const m=String(e&&e.message||e||'Lỗi không rõ');
+ return m==='nokey'?'Chưa nhập DeepSeek API key (⚙️)':/HTTP 401/.test(m)?'API key sai':/HTTP 402/.test(m)?'Tài khoản DeepSeek hết số dư'
+ :/not exist|unknown model|invalid model/i.test(m)?'Tên mô hình DeepSeek không hợp lệ (vào ⚙️ chọn lại)'
+ :/HTTP 429/.test(m)?'Máy chủ dịch quá tải, thử lại sau vài giây':/timeout/.test(m)?'Hết thời gian chờ, mạng chậm'
+ :/HTTP 5\d\d/.test(m)?'Máy chủ dịch đang bận':/Failed|NetworkError|Load failed|fetch/i.test(m)?'Lỗi mạng hoặc bị chặn kết nối'
+ :/Unexpected|JSON/.test(m)?'Máy chủ trả về dữ liệu lạ (có thể đang chặn tạm thời)':m};
+const fatal=e=>!!e&&(e.name==='AbortError'||e.message==='nokey'||e.status===401||e.status===402||/not exist|unknown model|invalid model/i.test(e.message||''));
+
+/* ---- Lớp mạng bền bỉ: timeout, tự thử lại (backoff), giới hạn số yêu cầu song song ---- */
+const RETRY=new Set([408,425,429,500,502,503,504]),
+ sleep=(ms,sig)=>new Promise((ok,no)=>{const t=setTimeout(ok,ms);sig&&sig.addEventListener('abort',()=>{clearTimeout(t);no(new DOMException('Aborted','AbortError'))},{once:true})});
+async function getJ(url,init,o={}){
+ const tries=o.tries||3,tmo=o.timeout||20000,sig=o.signal;let last;
+ for(let k=0;k<tries;k++){
+  if(sig&&sig.aborted)throw new DOMException('Aborted','AbortError');
+  const ctl=new AbortController(),onAb=()=>ctl.abort(),tm=setTimeout(()=>ctl.abort(),tmo);let wait=600*2**k+Math.random()*300;
+  if(sig)sig.addEventListener('abort',onAb,{once:true});
+  try{
+   const r=await fetch(url,{...init,signal:ctl.signal});
+   if(!r.ok){let m='';try{m=((await r.json()).error||{}).message||''}catch(e){}
+    const ra=Number(r.headers.get('retry-after'));if(ra>0&&ra<=8)wait=ra*1000;
+    throw Object.assign(new Error('HTTP '+r.status+(m?' – '+m:'')),{status:r.status})}
+   return await r.json()}
+  catch(e){
+   if(sig&&sig.aborted)throw e;
+   if(e.status&&!RETRY.has(e.status))throw e;
+   last=e.status?e:Object.assign(new Error(e.name==='AbortError'?'timeout':String(e.message||e)),{status:0})}
+  finally{clearTimeout(tm);sig&&sig.removeEventListener('abort',onAb)}
+  if(k<tries-1)await sleep(wait,sig)}
+ throw last}
+const Q={n:0,max:2,w:[]},
+ free=()=>{const f=Q.w.shift();f?f():Q.n--},
+ slot=async sig=>{if(Q.n<Q.max)Q.n++;else await new Promise(r=>Q.w.push(r));if(sig&&sig.aborted){free();throw new DOMException('Aborted','AbortError')}};
+const TC=new Map(),tcSet=(k,v)=>{TC.set(k,v);if(TC.size>400)TC.delete(TC.keys().next().value)};
+let job=0;
 
 /* ---- DeepSeek ---- */
 async function ds(messages,o={}){
  if(!CFG.key){$('cfg').classList.add('on');throw new Error('nokey')}
- const body={model:CFG.model,messages,temperature:.2,max_tokens:o.max||1500,stream:false};
- if(o.json!==false)body.response_format={type:'json_object'};
- if(!noThink)body.thinking={type:'disabled'};
- const go=()=>fetch('https://api.deepseek.com/chat/completions',{method:'POST',signal:o.signal,headers:{'Content-Type':'application/json',Authorization:'Bearer '+CFG.key},body:JSON.stringify(body)});
- let r=await go();
- if(r.status===400&&body.thinking){noThink=true;delete body.thinking;r=await go()}
- if(!r.ok)throw new Error('HTTP '+r.status);
- return(await r.json()).choices[0].message.content}
+ const js=o.json!==false;
+ const go=()=>{const b={model:CFG.model,messages,temperature:.2,max_tokens:o.max||1500,stream:false};
+  if(js)b.response_format={type:'json_object'};if(!noThink)b.thinking={type:'disabled'};
+  return getJ('https://api.deepseek.com/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+CFG.key},body:JSON.stringify(b)},{signal:o.signal,timeout:60000,tries:3})};
+ let j;
+ try{j=await go()}catch(e){if(e.status===400&&!noThink&&!/not exist|unknown model|invalid model/i.test(e.message)){noThink=true;j=await go()}else throw e}
+ const c=(j.choices||[])[0]||{},t=String(c.message&&c.message.content||'').trim();
+ if(!t)throw Object.assign(new Error('DeepSeek trả về rỗng'),{code:'empty'});
+ if(js&&c.finish_reason==='length')throw Object.assign(new Error('DeepSeek bị cắt cụt'),{code:'len'});
+ return t}
 const SYS='Bạn là phiên dịch viên Trung–Việt chuyên nghiệp. "items" là các câu tiếng Trung lấy từ nhận dạng giọng nói hoặc phụ đề: có thể sai đồng âm, thiếu dấu câu, hoặc dùng chữ phồn thể. "context" là các câu đứng trước để hiểu ngữ cảnh. Với mỗi item: sửa lỗi nhận dạng theo ngữ cảnh, viết lại bằng chữ Hán GIẢN THỂ có dấu câu, rồi dịch sang tiếng Việt tự nhiên, đúng nghĩa, giữ nguyên tên riêng. Chỉ trả về JSON dạng {"r":[{"zh":"...","vi":"..."}]}, cùng số lượng và thứ tự với items.';
-const gt=async(q,ex,sig)=>{const r=await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t'+(ex||'')+'&q='+encodeURIComponent(q),{signal:sig});if(!r.ok)throw new Error('HTTP '+r.status);return r.json()};
-const gtx=j=>j[0].filter(s=>s[0]).map(s=>s[0]).join('');
-async function trG(lines,o){
- if(lines.length>1)try{const a=gtx(await gt(lines.join('\n'),'',o.signal)).split('\n');if(a.length===lines.length)return lines.map((l,i)=>({zh:l,vi:a[i]}))}catch(e){if(e.name==='AbortError')throw e}
- const out=[];for(const l of lines)out.push({zh:l,vi:gtx(await gt(l,'',o.signal))});return out}
-async function lookG(h){const j=await gt(h,'&dt=bd');let t=gtx(j);if(Array.isArray(j[1]))t+='\n\n'+j[1].map(p=>p[0]+': '+(p[1]||[]).slice(0,6).join(', ')).join('\n');return t}
+const parseR=s=>{try{s=s.replace(/^\s*```(?:json)?\s*|\s*```\s*$/gi,'');const i=s.search(/[\[{]/),v=JSON.parse(s.slice(i,Math.max(s.lastIndexOf('}'),s.lastIndexOf(']'))+1)),a=Array.isArray(v)?v:v.r||v.items||v.results;return Array.isArray(a)?a:null}catch(e){return null}};
+async function trD(lines,o,d=0){
+ try{
+  const raw=await ds([{role:'system',content:SYS},{role:'user',content:JSON.stringify({context:hist.slice(-3),items:lines})}],{signal:o.signal,max:Math.min(8000,400+lines.join('').length*10)});
+  const a=parseR(raw),n=lines.length,S=x=>x&&typeof x.vi==='string'&&x.vi.trim()?x.vi.trim():null;
+  if(!a||!a.length)throw Object.assign(new Error('DeepSeek trả về sai định dạng'),{code:'fmt'});
+  if(n===1){const z=a.map(x=>x&&typeof x.zh==='string'?x.zh.trim():'').join(''),v=a.map(x=>S(x)||'').join(' ').trim();return[{zh:z||lines[0],vi:v||null}]}
+  if(a.length!==n)throw Object.assign(new Error('DeepSeek trả về sai số câu'),{code:'fmt'});
+  return lines.map((l,i)=>({zh:(a[i]&&typeof a[i].zh==='string'&&a[i].zh.trim())||l,vi:S(a[i])}))
+ }catch(e){
+  if(e.code!=='fmt'&&e.code!=='len'&&e.code!=='empty')throw e;
+  if(lines.length>1){const h=lines.length>>1;return(await trD(lines.slice(0,h),o)).concat(await trD(lines.slice(h),o))}
+  if(d<1)return trD(lines,o,d+1);
+  throw e}}
+
+/* ---- Google Dịch (gtx): gom nhóm theo độ dài URL, không làm mất cả lô khi 1 dòng lỗi ---- */
+const gtx=j=>(Array.isArray(j&&j[0])?j[0]:[]).filter(s=>s&&s[0]).map(s=>s[0]).join('');
+async function gtq(q,o={},ex){await slot(o.signal);
+ try{return await getJ('https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t'+(ex||'')+'&q='+encodeURIComponent(q),{},o)}
+ finally{setTimeout(free,150)}}
+async function trG(lines,o={}){
+ const out=lines.map(l=>({zh:l,vi:l.trim()?null:''})),todo=[];
+ lines.forEach((l,i)=>{if(out[i].vi===null){const c=TC.get(l);if(c!=null)out[i].vi=c;else todo.push(i)}});
+ const groups=[];let g=[],sz=0;
+ for(const i of todo){const n=encodeURIComponent(lines[i]).length+3;if(g.length&&(sz+n>1500||g.length>=12)){groups.push(g);g=[];sz=0}g.push(i);sz+=n}
+ if(g.length)groups.push(g);
+ let lastE=null;
+ await Promise.all(groups.map(async g=>{
+  try{
+   if(g.length>1){const a=gtx(await gtq(g.map(i=>lines[i]).join('\n'),o)).split('\n');
+    if(a.length===g.length){g.forEach((i,k)=>out[i].vi=a[k].trim());return}}
+   for(const i of g){try{out[i].vi=gtx(await gtq(lines[i],o)).trim()}catch(e){if(e.name==='AbortError')throw e;lastE=e}}
+  }catch(e){if(e.name==='AbortError')throw e;lastE=e}}));
+ if(todo.length&&lastE&&todo.every(i=>out[i].vi===null))throw lastE;
+ todo.forEach(i=>{if(out[i].vi)tcSet(lines[i],out[i].vi)});
+ if(lastE)out.err=lastE;
+ return out}
+async function lookG(h){const j=await gtq(h,{},'&dt=bd');let t=gtx(j);if(Array.isArray(j[1]))t+='\n\n'+j[1].map(p=>p[0]+': '+(p[1]||[]).slice(0,6).join(', ')).join('\n');return t}
+
+/* ---- Dịch: DeepSeek (có dự phòng Google) hoặc Google. vi===null nghĩa là câu đó chưa dịch được ---- */
 async function tr(lines,o={}){
- if(CFG.engine==='google')return trG(lines,o);
- const raw=await ds([{role:'system',content:SYS},{role:'user',content:JSON.stringify({context:hist.slice(-3),items:lines})}],{signal:o.signal,max:200+lines.join('').length*8});
- let j;try{j=JSON.parse(raw.replace(/^```json|```$/g,'').trim())}catch(e){throw new Error('DeepSeek trả về sai định dạng')}
- const a=j.r||j.items||[];return lines.map((l,i)=>({zh:(a[i]&&a[i].zh)||l,vi:(a[i]&&a[i].vi)||''}))}
+ if(CFG.engine!=='deepseek')return trG(lines,o);
+ let out;
+ try{out=await trD(lines,o)}catch(e){if(o.strict||fatal(e))throw e;out=lines.map(l=>({zh:l,vi:null}));out.err=e}
+ const miss=[];out.forEach((x,i)=>{if(x.vi==null)miss.push(i)});
+ if(miss.length&&o.strict)throw out.err||new Error('DeepSeek trả về sai định dạng');
+ if(miss.length)try{const g=await trG(miss.map(i=>lines[i]),o);miss.forEach((i,k)=>{if(g[k].vi!=null){out[i].vi=g[k].vi;out[i].fb=1}});if(g.err&&!out.err)out.err=g.err}
+ catch(e){if(e.name==='AbortError')throw e;out.err=out.err||e}
+ return out}
 
 function mk(zh,t){const c=el('div','card'),z=el('div','zh'),v=el('div','vi','Đang dịch…');
  if(t!=null){const b=el('button','tm',fmt(t));b.onclick=()=>{vid.currentTime=t;vid.play()};c.append(b)}
  const set=s=>{z.textContent='';seg(s).forEach(o=>{if(!o.w){z.append(o.s);return}const r=el('ruby','w'+(V[o.s]?' hl':''));r.dataset.h=o.s;r.append(o.s,el('rt',null,py(o.s)));r.onclick=()=>sheet(o.s,s);z.append(r)})};
  set(zh);c.append(z,v);return{c,v,set}}
 async function send(items){
- try{const r=await tr(items.map(x=>x.zh));
-  items.forEach((x,i)=>{const o=r[i];if(o.zh!==x.zh){x.zh=o.zh;x.card.set(x.zh)}x.vi=o.vi;x.card.v.textContent=o.vi;x.card.v.onclick=null;hist.push(x.zh)});hist=hist.slice(-6)}
- catch(e){items.forEach(x=>{const v=x.card.v;v.textContent='⚠️ '+errT(e)+' – chạm để thử lại';v.onclick=()=>{v.onclick=null;v.textContent='Đang dịch…';send([x])}})}}
+ let r=null,err=null;const bad=[];
+ try{r=await tr(items.map(x=>x.zh))}catch(e){err=e}
+ items.forEach((x,i)=>{const o=r&&r[i],v=x.card.v;
+  if(o&&o.vi!=null){if(o.zh!==x.zh){x.zh=o.zh;x.card.set(x.zh)}
+   x.vi=o.vi;v.textContent=o.vi;v.onclick=null;if(o.fb)v.dataset.fb=1;else delete v.dataset.fb;hist.push(x.zh)}
+  else{bad.push(x);v.textContent='⚠️ '+errT(err||(r&&r.err)||new Error('Thiếu bản dịch'))+' – chạm để thử lại';
+   v.onclick=()=>{v.onclick=null;v.textContent='Đang dịch…';send([x])}}});
+ hist=hist.slice(-6);return bad}
 
 /* ---- bản dịch nháp ngay khi đang nói (hủy bản cũ, chỉ gọi khi đã ngừng ~0.6s) ---- */
 let dT=null,dA=null,dLast='';
-function draft(t){clearTimeout(dT);if(needKey()||t.length<3||t===dLast)return;
- dT=setTimeout(async()=>{dA&&dA.abort();dA=new AbortController();dLast=t;try{const r=await tr([t],{signal:dA.signal});$('lvv').textContent=r[0].vi}catch(e){}},600)}
+function draft(t){clearTimeout(dT);if(t.length<3||t===dLast)return;
+ dT=setTimeout(async()=>{if(Q.n>=Q.max)return;dA&&dA.abort();const c=dA=new AbortController();dLast=t;
+  try{const r=await trG([t],{signal:c.signal,tries:1,timeout:8000});if(!c.signal.aborted&&r[0].vi)$('lvv').textContent=r[0].vi}catch(e){}},700)}
 
 /* ---- nhận câu nghe được ---- */
 function onText(t){
@@ -171,8 +253,13 @@ async function transcribe(f,model){
  hint('Đang giải mã âm thanh…');const a=await pcm(f);
  hint('Đang nhận dạng lời thoại… (video dài có thể mất vài phút, đừng tắt trang)');
  return asrP(a,{language:'chinese',task:'transcribe',return_timestamps:true,chunk_length_s:30,stride_length_s:5})}
-function show(a){L=a;$('vb').textContent='';a.forEach(x=>{x.card=mk(x.zh,x.t);$('vb').append(x.card.c)})}
-async function transAll(a){hist=[];for(let i=0;i<a.length;i+=12){hint('Đang dịch '+Math.min(i+12,a.length)+'/'+a.length+'…');await send(a.slice(i,i+12))}hint('Xong 🎉 Chạm vào giờ để nhảy tới đoạn đó.')}
+function show(a){job++;L=a;$('vb').textContent='';a.forEach(x=>{x.card=mk(x.zh,x.t);$('vb').append(x.card.c)})}
+const chunk=(a,maxN,maxC)=>{const r=[];let g=[],c=0;for(const x of a){const n=x.zh.length;if(g.length&&(g.length>=maxN||c+n>maxC)){r.push(g);g=[];c=0}g.push(x);c+=n}if(g.length)r.push(g);return r};
+async function transAll(a){
+ const my=job,ds_=CFG.engine==='deepseek',gs=chunk(a,ds_?10:12,ds_?700:1200);let done=0,bad=[];hist=[];
+ for(const g of gs){if(my!==job)return;hint('Đang dịch '+(done+g.length)+'/'+a.length+'…');bad.push(...await send(g));done+=g.length}
+ if(bad.length&&my===job){hint('Thử lại '+bad.length+' câu lỗi…');await sleep(1500);const b2=[];for(const x of bad){if(my!==job)return;b2.push(...await send([x]))}bad=b2}
+ if(my===job)hint(bad.length?'Xong, còn '+bad.length+' câu lỗi – chạm vào câu ⚠️ để dịch lại.':'Xong 🎉 Chạm vào giờ để nhảy tới đoạn đó.')}
 let file=null;
 $('vf').onchange=e=>{file=e.target.files[0];if(!file)return;vid.src=URL.createObjectURL(file);vid.style.display='block';hint('Sẵn sàng 🎬')};
 $('vl').onclick=async()=>{if(!file){hint('Hãy chọn video trước nhé 🎬');return}if(needKey()){$('cfg').classList.add('on');return}$('vl').disabled=true;
@@ -198,7 +285,7 @@ vid.ontimeupdate=()=>{let k=-1;L.forEach((x,i)=>{if(x.t!=null&&x.t<=vid.currentT
 const dc={};
 function sb(){$('sv').textContent=V[cur]?'💔 Bỏ lưu':'💖 Lưu từ'}
 async function sheet(h,s){cur=h;curS=s;$('shh').textContent=h;$('shp').textContent=py(h);$('sdt').textContent='Đang tra từ điển…';sb();$('sh').classList.add('on');
- try{const k=h+'|'+s;if(!dc[k])dc[k]=CFG.engine==='google'?await lookG(h):await ds([{role:'user',content:'Tra từ điển Hán–Việt cho từ "'+h+'" trong câu "'+s+'". Trả lời bằng tiếng Việt, văn bản thường (không markdown, không in đậm), gồm các dòng:\nHán Việt: …\nLoại từ: …\nNghĩa trong câu: …\nNghĩa khác: …\nVí dụ: 2 ví dụ ngắn dạng Hán – pinyin – Việt.'}],{json:false,max:450});if(cur===h)$('sdt').textContent=dc[k]}
+ try{const k=h+'|'+s;if(!dc[k]){if(CFG.engine==='google')dc[k]=await lookG(h);else try{dc[k]=await ds([{role:'user',content:'Tra từ điển Hán–Việt cho từ "'+h+'" trong câu "'+s+'". Trả lời bằng tiếng Việt, văn bản thường (không markdown, không in đậm), gồm các dòng:\nHán Việt: …\nLoại từ: …\nNghĩa trong câu: …\nNghĩa khác: …\nVí dụ: 2 ví dụ ngắn dạng Hán – pinyin – Việt.'}],{json:false,max:450})}catch(e){if(fatal(e))throw e;dc[k]=await lookG(h)}}if(cur===h)$('sdt').textContent=dc[k]}
  catch(e){if(cur===h)$('sdt').textContent='⚠️ '+errT(e)}}
 const hlAll=()=>document.querySelectorAll('ruby.w').forEach(s=>s.classList.toggle('hl',!!V[s.dataset.h]));
 $('sx').onclick=()=>$('sh').classList.remove('on');
@@ -216,7 +303,7 @@ $('cb').onclick=()=>{$('ce').value=CFG.engine;$('ck').value=CFG.key;$('cm').valu
 $('cx').onclick=()=>$('cfg').classList.remove('on');
 $('cfg').onclick=e=>{if(e.target.id==='cfg')$('cfg').classList.remove('on')};
 $('cs').onclick=async()=>{CFG.engine=$('ce').value;CFG.key=$('ck').value.trim();CFG.model=$('cm').value;saveC();noThink=false;$('cst').textContent='Đang thử kết nối…';
- try{const r=await tr(['你好，很高兴认识你']);$('cst').textContent='✅ Kết nối OK: '+r[0].vi;st('Chạm micro để bắt đầu')}
+ try{const r=await tr(['你好，很高兴认识你'],{strict:true});$('cst').textContent='✅ Kết nối OK: '+r[0].vi;st('Chạm micro để bắt đầu')}
  catch(e){$('cst').textContent='⚠️ '+errT(e)}};
 if(needKey())st('Bấm ⚙️ để nhập DeepSeek API key');
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button,.tab').forEach(e=>e.classList.remove('on'));b.classList.add('on');$(b.dataset.t).classList.add('on')});
